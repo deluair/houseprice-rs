@@ -1,0 +1,19 @@
+[package]
+name = "houseprice-cli"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/deluair/houseprice-rs"
+description = "Residential and commercial property price index estimators (cli)"
+default-run = "houseprice"
+
+[dependencies]
+houseprice-core = { path = "../houseprice-core", version = "0.1.0" }
+
+[[bin]]
+name = "houseprice"
+path = "src/main.rs"
+
+[[bin]]
+name = "kernel"
+path = "src/kernel.rs"
