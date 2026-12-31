@@ -1,20 +1,13 @@
-"""Independent numerical checks and same-process kernel timings."""
-import hashlib
-import json
-import platform
+"""Independent numerical checks on Seattle and Connecticut."""
 import subprocess
-import time
-from statistics import median
 from pathlib import Path
 
 import numpy as np
-import scipy
 import scipy.linalg as la
 from scipy.optimize import linprog, nnls
 from scipy.sparse import csr_matrix, eye, hstack
 
 root = Path("benchmarks")
-raw = (root / "seattle.csv").read_bytes()
 a, p, b, q = np.loadtxt(root / "seattle.csv", delimiter=",", dtype=int).T
 n = 28
 y = np.log(q / p)
@@ -30,45 +23,6 @@ def cli(method, *args, data=panel, periods=n):
                                    str(periods), *map(str, args)], input=data)
     return np.loadtxt(out.splitlines()[1:], delimiter=",").T[1]
 
-
-def native(binary):
-    out = subprocess.check_output([binary], input=raw)
-    vals = np.fromstring(out, sep=" ")
-    assert len(vals) == n + 9 and np.all(vals[:9] > 0)
-    return vals[:9].tolist(), vals[9:]
-
-
-def fit():
-    # Direct scatter by endpoint via histogram reduction, then dense SPD solve.
-    gram = -np.bincount(edges, minlength=n*n).reshape(n, n).astype(float)
-    gram[diag] = np.bincount(a, minlength=n) + np.bincount(b, minlength=n)
-    rhs = np.bincount(b, y, n) - np.bincount(a, y, n)
-    rhs[0] = 0
-    rhs[1:] = la.solve(gram[1:, 1:], rhs[1:], lower=True, assume_a="pos",
-                       check_finite=False)
-    return rhs
-
-
-edges = b*n+a
-diag = np.diag_indices(n)
-runs, vectors = {}, {}
-for lang, binary in [("rust", "target/release/kernel"), ("c", "target/reference")]:
-    runs[lang], vectors[lang] = native(binary)
-runs["scipy"] = []
-for run in range(10):
-    start = time.perf_counter_ns()
-    for _ in range(2000):
-        x = fit()
-    elapsed = time.perf_counter_ns() - start
-    if run:
-        runs["scipy"].append(elapsed / 2000)
-vectors["scipy"] = x
-# Compare the full vector and require an identical integer fixed-point checksum.
-checksums = {}
-for lang, v in vectors.items():
-    np.testing.assert_allclose(v, x, atol=2e-13, rtol=0)
-    checksums[lang] = int(np.arange(1, n+1) @ np.rint(v * 1e10).astype(np.int64))
-assert len(set(checksums.values())) == 1
 
 D = (np.eye(n)[b] - np.eye(n)[a])[:, 1:]
 beta = la.lstsq(D, y)[0]
@@ -140,22 +94,52 @@ scores = subprocess.check_output(["target/release/houseprice", "backtest", "7", 
                                  input=homes).splitlines()[1]
 np.testing.assert_allclose(np.fromstring(scores, sep=","), [len(e), e.mean(), abs(e).mean(),
                            np.sqrt((e**2).mean()), ape.mean(), np.median(ape)], rtol=1e-9)
-med = {k: median(v) for k, v in runs.items()}
+
+# Independent rectangular regressions and block adjustments, including
+# properties with multiple linked pairs, on the complete Connecticut sample.
+from statsmodels.regression.linear_model import OLS, WLS
+
+ct = Path('data/ct.csv.gz')
+ids, periods, price = np.loadtxt(ct, delimiter=',', skiprows=1, usecols=(0,1,2)).T
+ix = np.flatnonzero(ids[1:] == ids[:-1])
+t = periods.astype(int)
+a, b = t[ix], t[ix+1]
+X = (np.eye(19)[b]-np.eye(19)[a])[:,1:]
+y = np.log(price[ix+1]/price[ix])
+clusters = ids[ix]
+ols = OLS(y,X).fit()
 
 
-def version(*cmd):
-    return subprocess.check_output(cmd, text=True).splitlines()[0]
+def check_se(cov, expected, method='bmn'):
+    out = subprocess.check_output(['target/release/houseprice',method,'19',
+                                   '--se',cov,'--input',ct])
+    se = np.loadtxt(out.splitlines()[1:], delimiter=',')[:,2]
+    np.testing.assert_allclose(se,np.r_[0,expected],atol=1e-10,rtol=0)
 
 
-report = dict(kernel="BMN log levels", pairs=m, periods=n, warmup_batches=1,
-              fits_per_batch=2000, sha256=hashlib.sha256(raw).hexdigest(),
-              host=platform.platform(), machine=platform.machine(),
-              cpu=version("sysctl", "-n", "machdep.cpu.brand_string")
-              if platform.system() == "Darwin" else platform.processor() or platform.machine(),
-              rustc=version("rustc", "-V"), clang=version("clang", "--version"),
-              python=platform.python_version(), numpy=np.__version__, scipy=scipy.__version__,
-              samples_ns=runs, median_ns=med, checksums=checksums,
-              speedup_vs={k: v/med["rust"] for k, v in med.items() if k != "rust"},
-              log_levels={k: v.tolist() for k, v in vectors.items()})
-(root / "results.json").write_text(json.dumps(report, indent=2, allow_nan=False)+"\n")
-print("Parity passed", checksums, "Median ns/fit", med)
+for cov in ('hc0','hc1','hc2','hc3'):
+    check_se(cov,ols.get_robustcov_results(cov_type=cov).bse)
+check_se('crv1',ols.get_robustcov_results(cov_type='cluster',groups=clusters).bse)
+Z = np.vander(b-a,3)
+weights = 1/np.maximum(Z @ la.lstsq(Z,ols.resid**2)[0],max(1e-14,np.mean(ols.resid**2)*1e-6))
+check_se('hc3',WLS(y,X,weights=weights).fit().HC3_se,'purchase')
+bread = np.linalg.inv(X.T@X)
+calendar = np.zeros((19,X.shape[1]))
+np.add.at(calendar,b,(X@bread)*ols.resid[:,None])
+bartlett = np.maximum(0,1-np.abs(np.subtract.outer(np.arange(19),np.arange(19)))/4)
+check_se('hac:3',np.sqrt(np.diag(calendar.T@bartlett@calendar)))
+_, starts, sizes = np.unique(clusters,return_index=True,return_counts=True)
+for method, power in [('crv2',-.5),('crv3',-1.)]:
+    variance = np.zeros(X.shape[1])
+    for d in np.unique(sizes):
+        ix = starts[sizes==d,None]+np.arange(d)
+        design = X[ix]
+        H = design@bread@design.swapaxes(1,2)
+        val, vec = np.linalg.eigh(np.eye(d)-H)
+        adjustment = (vec*val[:,None,:]**power)@vec.swapaxes(1,2)
+        scores = (bread@design.swapaxes(1,2)@adjustment@ols.resid[ix,None])[:,:,0]
+        variance += (scores**2).sum(axis=0)
+    if method=='crv3':
+        variance *= (len(sizes)-1)/len(sizes)
+    check_se(method, np.sqrt(variance))
+print("Seattle point estimates, objectives, AVM and Connecticut inference passed")

@@ -1,8 +1,20 @@
 use houseprice_core::*;
-use std::io::{self, BufRead};
+use std::io::{self, Read};
 type Fallible<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 fn main() -> Fallible<()> {
-    let args: Vec<_> = std::env::args().skip(1).collect();
+    let mut args: Vec<_> = std::env::args().skip(1).collect();
+    let mut option = |key: &str| -> Fallible<Option<String>> {
+        let Some(i) = args.iter().position(|a| a == key) else {
+            return Ok(None);
+        };
+        if i + 1 >= args.len() {
+            return Err(format!("missing {key} argument").into());
+        }
+        args.remove(i);
+        Ok(Some(args.remove(i)))
+    };
+    let file = option("--input")?;
+    let se = option("--se")?;
     let arg = |i: usize| {
         args.get(i)
             .map(String::as_str)
@@ -13,7 +25,7 @@ fn main() -> Fallible<()> {
     let num = |i| -> Fallible<f64> { Ok(arg(i)?.parse()?) };
     let count = match method {
         "bmn" | "cs" | "arithmetic" | "value" | "purchase" | "all" | "fgls" => 2,
-        "quantile" => 3,
+        "quantile" | "vintage" => 3,
         "spatial" | "hybrid" => 5,
         "backtest" => 4,
         _ => return Err("unknown method".into()),
@@ -22,50 +34,102 @@ fn main() -> Fallible<()> {
         return Err("wrong parameter count".into());
     }
     let hed = matches!(method, "spatial" | "hybrid" | "backtest" | "fgls");
-    let mut homes = Vec::new();
-    let mut sales = Vec::new();
-    for (i, line) in io::stdin().lock().lines().enumerate() {
-        let line = line?;
-        let parse = || -> Fallible<Home> {
-            let mut parts = line.split(',').map(str::trim);
-            let mut field = || parts.next().ok_or("missing field");
-            let sale = Sale {
-                id: field()?.parse()?,
-                t: field()?.parse()?,
-                price: field()?.parse()?,
-                kind: match field()? {
-                    "P" => Kind::Purchase,
-                    "A" => Kind::Appraisal,
-                    _ => return Err("expected P or A".into()),
-                },
-            };
-            if sale.t >= n || !sale.price.is_finite() || sale.price <= 0. {
-                return Err("invalid period or price".into());
-            }
-            let xy = if hed {
-                [field()?.parse()?, field()?.parse()?]
-            } else {
-                [0.; 2]
-            };
-            if !hed && parts.clone().next().is_some() {
-                return Err("unexpected columns".into());
-            }
-            Ok(Home {
-                sale,
-                xy,
-                features: parts
-                    .map(str::parse)
-                    .collect::<std::result::Result<_, _>>()?,
-            })
-        };
-        let r = parse().map_err(|e| format!("line {}: {e}", i + 1))?;
-        if hed {
-            homes.push(r)
-        } else {
-            sales.push(r.sale)
+    let input: Box<dyn Read> = match file {
+        Some(path) => Box::new(std::fs::File::open(path)?),
+        None => Box::new(io::stdin().lock()),
+    };
+    let Panel {
+        homes,
+        sales,
+        dropped,
+    } = read_panel(input, n, hed)?;
+    if dropped > 0 {
+        eprintln!("dropped {dropped} incomplete records");
+    }
+    if let Some(se) = se {
+        if hed || method == "vintage" {
+            return Err("expected a repeat-sales estimator".into());
         }
+        let sample = if method == "all" {
+            Sample::AllTransactions
+        } else {
+            Sample::PurchaseOnly
+        };
+        let model = match method {
+            "purchase" | "all" => Some(Model::Fhfa),
+            "cs" => Some(Model::Geometric),
+            "arithmetic" => Some(Model::Arithmetic),
+            "value" => Some(Model::ValueWeighted),
+            _ => None,
+        };
+        let fit = if let Some(params) = se.strip_prefix("boot:") {
+            let (draws, seed) = params.split_once(':').ok_or("use boot:DRAWS:SEED")?;
+            let tau = if method == "quantile" {
+                Some(num(2)?)
+            } else {
+                None
+            };
+            bootstrap(&sales, n, sample, draws.parse()?, seed.parse()?, |p| {
+                if let Some(t) = tau {
+                    quantile(p, n, t, 1e-8, 150)
+                } else if let Some(m) = model {
+                    Ok(weighted(p, n, m)?.index)
+                } else {
+                    bmn(p, n)
+                }
+            })?
+        } else {
+            if method == "quantile" {
+                return Err("use bootstrap for quantiles".into());
+            }
+            use Covariance::*;
+            let cov = match se.as_str() {
+                "hc0" => Hc0,
+                "hc1" => Hc1,
+                "hc2" => Hc2,
+                "hc3" => Hc3,
+                "crv1" => Crv1,
+                "crv2" => Crv2,
+                "crv3" => Crv3,
+                other => Hac(other
+                    .strip_prefix("hac:")
+                    .ok_or("unknown covariance")?
+                    .parse()?),
+            };
+            inference(&sales, n, sample, model, cov)?
+        };
+        println!("period,index,log_se");
+        for (i, v) in fit.index.iter().enumerate() {
+            println!("{i},{v},{}", fit.log_se[i]);
+        }
+        return Ok(());
     }
     let index = match method {
+        "vintage" => {
+            let cut: usize = arg(2)?.parse()?;
+            if cut >= n {
+                return Err("cut must precede full period count".into());
+            }
+            let p = pairs(&sales, Sample::PurchaseOnly)?;
+            let early: Vec<_> = p
+                .iter()
+                .copied()
+                .filter(|r| r.endpoints().2 < cut)
+                .collect();
+            let full = bmn(&p, n)?;
+            let r = revisions(&bmn(&early, cut)?, &full)?;
+            println!("periods,log_bias,log_mae,log_rmse,full_period_volatility");
+            println!(
+                "{},{},{},{},{}",
+                r.count,
+                r.bias,
+                r.mae,
+                r.rmse,
+                volatility(&full, 1.)?
+            );
+            return Ok(());
+        }
+
         "fgls" => hybrid_fgls(&homes, n)?.0.index,
         "spatial" => {
             Spatial::new(&homes, n)?

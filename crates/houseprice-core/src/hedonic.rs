@@ -50,6 +50,7 @@ struct Regression {
     a: Vec<f64>,
     b: Vec<f64>,
     z: Vec<f64>,
+    design: Option<Vec<f64>>,
 }
 impl Regression {
     fn new(d: usize) -> Self {
@@ -57,6 +58,7 @@ impl Regression {
             a: vec![0.; d * d],
             b: vec![0.; d],
             z: vec![0.; d],
+            design: None,
         }
     }
     fn row(&mut self, r: &Home, n: usize) {
@@ -65,6 +67,12 @@ impl Regression {
         self.z[n..].copy_from_slice(&r.features);
     }
     fn add(&mut self, w: f64, y: f64) {
+        if let Some(rows) = &mut self.design {
+            let s = w.sqrt();
+            rows.extend(self.z.iter().map(|x| x * s));
+            rows.push(s * y);
+            return;
+        }
         let d = self.b.len();
         for (i, &v) in self.z.iter().enumerate() {
             if v == 0. {
@@ -80,6 +88,11 @@ impl Regression {
     // A local row has exactly one time indicator. Touch only that
     // diagonal, its feature cross terms and the feature block.
     fn local(&mut self, r: &Home, n: usize, w: f64) {
+        if self.design.is_some() {
+            self.row(r, n);
+            self.add(w, r.sale.price.ln());
+            return;
+        }
         let t = r.sale.t;
         let y = r.sale.price.ln();
         let d = self.b.len();
@@ -95,9 +108,52 @@ impl Regression {
             }
         }
     }
-    fn solve(&mut self) -> Result<()> {
-        factor(&mut self.a, self.b.len(), 0)?;
-        solve(&self.a, &mut self.b, 0)
+    // Replay the rectangular design only on weak pivots. Scaling before
+    // the SVD makes rank decisions independent of feature units.
+    fn solve(&mut self, n: usize, replay: impl FnOnce(&mut Self) -> Result<()>) -> Result<()> {
+        let d = self.b.len();
+        if factor(&mut self.a, d, 0).is_ok() {
+            return solve(&self.a, &mut self.b, 0);
+        }
+        use nalgebra::{DMatrix, DVector};
+        self.design = Some(Vec::new());
+        let result = replay(self);
+        let rows = self.design.take().unwrap();
+        result?;
+        let m = rows.len() / (d + 1);
+        if m < n {
+            return Err(SINGULAR);
+        }
+        let mut x = DMatrix::from_fn(m, d, |i, j| rows[i * (d + 1) + j]);
+        let y = DVector::from_fn(m, |i, _| rows[i * (d + 1) + d]);
+        let mut scales = Vec::with_capacity(d);
+        for mut col in x.column_iter_mut() {
+            let scale = col.norm();
+            if !scale.is_finite() {
+                return Err(INVALID);
+            }
+            let scale = if scale == 0. { 1. } else { scale };
+            col /= scale;
+            scales.push(scale);
+        }
+        let svd = nalgebra::linalg::SVD::try_new(x, true, true, f64::EPSILON * 5., 1000)
+            .ok_or(SINGULAR)?;
+        let tol = svd.singular_values[0] * f64::EPSILON * m.max(d) as f64 * 10.;
+        let rank = svd.singular_values.iter().filter(|v| **v > tol).count();
+        // Each time indicator must lie in the retained row space, even
+        // for wide designs whose thin SVD omits some null directions.
+        let vt = svd.v_t.as_ref().ok_or(SINGULAR)?;
+        if (0..n).any(|i| vt.column(i).rows(0, rank).norm_squared() < 1. - 1e-10) {
+            return Err(SINGULAR);
+        }
+        let coef = svd.solve(&y, tol).map_err(|_| SINGULAR)?;
+        for j in 0..d {
+            self.b[j] = coef[j] / scales[j];
+            if !self.b[j].is_finite() {
+                return Err(SINGULAR);
+            }
+        }
+        Ok(())
     }
     fn output(&self, n: usize) -> Result<Hedonic> {
         let intercept = self.b[0];
@@ -161,15 +217,19 @@ impl<'a> Spatial<'a> {
         let reg = &mut self.reg;
         reg.a.fill(0.);
         reg.b.fill(0.);
-        for r in &self.rows[lo..hi] {
-            let u = (r.xy[0] - x) / radius;
-            let v = (r.xy[1] - y) / radius;
-            let w = 1. - u * u - v * v;
-            if w > 0. {
-                reg.local(r, self.n, w * w)
+        let accumulate = |reg: &mut Regression| {
+            for r in &self.rows[lo..hi] {
+                let u = (r.xy[0] - x) / radius;
+                let v = (r.xy[1] - y) / radius;
+                let w = 1. - u * u - v * v;
+                if w > 0. {
+                    reg.local(r, self.n, w * w)
+                }
             }
-        }
-        reg.solve()
+            Ok(())
+        };
+        accumulate(reg)?;
+        reg.solve(self.n, accumulate)
     }
 }
 /// Variances of permanent quality, per-period innovations and sale noise.
@@ -193,42 +253,46 @@ pub fn hybrid(rows: &[Home], n: usize, c: Components) -> Result<Hedonic> {
     let mut sorted: Vec<_> = rows.iter().collect();
     sorted.sort_unstable_by_key(|r| (r.sale.id, r.sale.t));
     let mut reg = Regression::new(d);
-    let mut mean = vec![0.; d];
-    let mut price = 0.;
-    let mut var = 0.;
-    let mut last = None;
-    for r in sorted {
-        let Sale { id, t, .. } = r.sale;
-        match last {
-            Some((i, s)) if i == id => {
-                if t == s {
-                    return Err(INVALID);
+    let accumulate = |reg: &mut Regression| {
+        let mut mean = vec![0.; d];
+        let mut price = 0.;
+        let mut var = 0.;
+        let mut last = None;
+        for r in &sorted {
+            let Sale { id, t, .. } = r.sale;
+            match last {
+                Some((i, s)) if i == id => {
+                    if t == s {
+                        return Err(INVALID);
+                    }
+                    var += c.walk * (t - s) as f64;
                 }
-                var += c.walk * (t - s) as f64;
+                _ => {
+                    mean.fill(0.);
+                    price = 0.;
+                    var = c.quality + c.walk * t as f64;
+                }
             }
-            _ => {
-                mean.fill(0.);
-                price = 0.;
-                var = c.quality + c.walk * t as f64;
+            last = Some((id, t));
+            let total = var + c.noise;
+            if !positive(total) {
+                return Err(INVALID);
             }
+            let gain = var / total;
+            reg.row(r, n);
+            for (v, m) in reg.z.iter_mut().zip(&mut mean) {
+                *v -= *m;
+                *m += gain * *v;
+            }
+            let e = r.sale.price.ln() - price;
+            reg.add(1. / total, e);
+            price += gain * e;
+            var = gain * c.noise;
         }
-        last = Some((id, t));
-        let total = var + c.noise;
-        if !positive(total) {
-            return Err(INVALID);
-        }
-        let gain = var / total;
-        reg.row(r, n);
-        for (v, m) in reg.z.iter_mut().zip(&mut mean) {
-            *v -= *m;
-            *m += gain * *v;
-        }
-        let e = r.sale.price.ln() - price;
-        reg.add(1. / total, e);
-        price += gain * e;
-        var = gain * c.noise;
-    }
-    reg.solve()?;
+        Ok(())
+    };
+    accumulate(&mut reg)?;
+    reg.solve(n, accumulate)?;
     reg.output(n)
 }
 
@@ -237,11 +301,15 @@ pub fn hybrid(rows: &[Home], n: usize, c: Components) -> Result<Hedonic> {
 pub fn hybrid_fgls(rows: &[Home], n: usize) -> Result<(Hedonic, Components)> {
     let d = validate(rows, n)?;
     let mut reg = Regression::new(d);
-    for r in rows {
-        reg.row(r, n);
-        reg.add(1., r.sale.price.ln())
-    }
-    reg.solve()?;
+    let accumulate = |reg: &mut Regression| {
+        for r in rows {
+            reg.row(r, n);
+            reg.add(1., r.sale.price.ln())
+        }
+        Ok(())
+    };
+    accumulate(&mut reg)?;
+    reg.solve(n, accumulate)?;
     let ols = reg.output(n)?;
     let mut sorted: Vec<_> = rows.iter().collect();
     sorted.sort_unstable_by_key(|r| (r.sale.id, r.sale.t));

@@ -33,7 +33,7 @@ pub fn revisions(old: &[f64], new: &[f64]) -> Result<Errors> {
     errors(
         old.iter()
             .zip(new)
-            .map(|(a, b)| (b / new[0]).ln() - (a / old[0]).ln()),
+            .map(|(a, b)| (b.ln() - new[0].ln()) - (a.ln() - old[0].ln())),
     )
 }
 /// Annualized sample standard deviation of one-period log returns.

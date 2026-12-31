@@ -1,4 +1,8 @@
 //! Price indices for ordered, equally spaced periods. Period zero is the base.
+mod inference;
+pub use inference::*;
+mod input;
+pub use input::*;
 mod diagnostics;
 mod hedonic;
 mod repeat;
@@ -100,6 +104,10 @@ pub enum Sample {
 }
 /// Filter before linking. Reject ambiguous property-period ties.
 pub fn pairs(rows: &[Sale], sample: Sample) -> Result<Vec<Pair>> {
+    link(rows, sample, |_, pair| pair)
+}
+
+fn link<T>(rows: &[Sale], sample: Sample, make: impl Fn(u64, Pair) -> T) -> Result<Vec<T>> {
     let mut s: Vec<_> = rows
         .iter()
         .filter(|r| matches!(sample, Sample::AllTransactions) || r.kind == Kind::Purchase)
@@ -110,6 +118,6 @@ pub fn pairs(rows: &[Sale], sample: Sample) -> Result<Vec<Pair>> {
     s.sort_unstable_by_key(|r| (r.id, r.t));
     s.windows(2)
         .filter(|p| p[0].id == p[1].id)
-        .map(|p| Pair::new(p[0].t, p[0].price, p[1].t, p[1].price))
+        .map(|p| Pair::new(p[0].t, p[0].price, p[1].t, p[1].price).map(|pair| make(p[0].id, pair)))
         .collect()
 }

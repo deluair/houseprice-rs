@@ -5,3 +5,9 @@ edition = "2021"
 license = "MIT"
 repository = "https://github.com/deluair/houseprice-rs"
 description = "Residential and commercial property price index estimators (core)"
+
+[dependencies]
+csv = "1.4"
+flate2 = "1"
+serde_json = "1"
+nalgebra = { version = "0.34", default-features = false, features = ["std"] }

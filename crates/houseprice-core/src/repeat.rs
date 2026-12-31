@@ -107,26 +107,7 @@ pub fn weighted(rows: &[Pair], n: usize, model: Model) -> Result<Weighted> {
             }
         }
     }
-    let floor = (rhs[0] / m[0] * 1e-6).max(1e-14);
-    let mut d = if matches!(model, Model::Fhfa) { 3 } else { 2 };
-    let variance = loop {
-        let mut a = m;
-        let mut v = rhs;
-        for i in 0..d {
-            for j in 0..=i {
-                a[i * d + j] = m[i * 3 + j]
-            }
-        }
-        if factor(&mut a, d, 0).is_ok() {
-            solve(&a, &mut v[..d], 0)?;
-            v[d..].fill(0.);
-            break [v[0], v[1] / n as f64, v[2] / (n * n) as f64];
-        }
-        if d == 1 {
-            return Err(SINGULAR);
-        }
-        d -= 1;
-    };
+    let (variance, floor) = duration(m, rhs, n, model)?;
     let [c, l, s] = variance;
     let weight = |r: &Pair| {
         let h = r.gap();
@@ -306,4 +287,169 @@ pub fn quantile(
         }
     }
     Err("quantile iteration limit exceeded")
+}
+
+fn duration(m: [f64; 9], rhs: [f64; 3], n: usize, model: Model) -> Result<([f64; 3], f64)> {
+    let floor = (rhs[0] / m[0] * 1e-6).max(1e-14);
+    let mut d = if matches!(model, Model::Fhfa) { 3 } else { 2 };
+    let variance = loop {
+        let mut a = m;
+        let mut v = rhs;
+        for i in 0..d {
+            for j in 0..=i {
+                a[i * d + j] = m[i * 3 + j]
+            }
+        }
+        if factor(&mut a, d, 0).is_ok() {
+            solve(&a, &mut v[..d], 0)?;
+            v[d..].fill(0.);
+            break [v[0], v[1] / n as f64, v[2] / (n * n) as f64];
+        }
+        if d == 1 {
+            return Err(SINGULAR);
+        }
+        d -= 1;
+    };
+    Ok((variance, floor))
+}
+
+/// A block shares both endpoints, hence also fitted change and WRS weight.
+struct Block {
+    i: usize,
+    j: usize,
+    range: std::ops::Range<usize>,
+    count: usize,
+    sum: f64,
+}
+
+/// Reusable SoA workspace. Sorting and packing happen once. Each call
+/// reduces every log return again, without storing an N by T design.
+pub struct Grouped {
+    blocks: Vec<Block>,
+    y: Vec<[f64; 16]>,
+    gram: Vec<f64>,
+    beta: Vec<f64>,
+}
+
+#[inline(always)]
+fn reduce<const SQUARE: bool>(chunks: &[[f64; 16]], count: usize, change: f64) -> f64 {
+    let add = |a: f64, v: f64| {
+        if SQUARE {
+            let e = v - change;
+            e.mul_add(e, a)
+        } else {
+            a + v
+        }
+    };
+    // Zero padding is neutral only in the first pass.
+    let (chunks, tail) = if SQUARE && !count.is_multiple_of(16) {
+        (&chunks[..count / 16], &chunks[count / 16][..count % 16])
+    } else {
+        (chunks, &[][..])
+    };
+    let mut acc = [0.; 16];
+    for chunk in chunks {
+        for i in 0..16 {
+            acc[i] = add(acc[i], chunk[i]);
+        }
+    }
+    for i in 0..8 {
+        acc[i] += acc[i + 8];
+    }
+    for i in 0..4 {
+        acc[i] += acc[i + 4];
+    }
+    for i in 0..2 {
+        acc[i] += acc[i + 2];
+    }
+    acc[0] += acc[1];
+    tail.iter().fold(acc[0], |a, &v| add(a, v))
+}
+
+impl Grouped {
+    pub fn new(rows: &[Pair], n: usize) -> Result<Self> {
+        dimension(n)?;
+        if rows.len() < n - 1 || rows.iter().any(|r| r.b >= n) {
+            return Err(INVALID);
+        }
+        let mut sorted: Vec<_> = rows.iter().collect();
+        sorted.sort_by_key(|r| (r.a, r.b));
+        let mut blocks = Vec::new();
+        let mut y = Vec::with_capacity(rows.len().div_ceil(16));
+        for group in sorted.chunk_by(|a, b| a.a == b.a && a.b == b.b) {
+            let start = y.len();
+            for chunk in group.chunks(16) {
+                let mut tile = [0.; 16];
+                for (v, r) in tile.iter_mut().zip(chunk) {
+                    *v = r.y
+                }
+                y.push(tile);
+            }
+            blocks.push(Block {
+                i: group[0].a,
+                j: group[0].b,
+                range: start..y.len(),
+                count: group.len(),
+                sum: 0.,
+            });
+        }
+        Ok(Self {
+            blocks,
+            y,
+            gram: vec![0.; n * n],
+            beta: vec![0.; n],
+        })
+    }
+
+    fn fit(&mut self, weight: impl Fn(f64) -> f64) -> Result<()> {
+        let n = self.beta.len();
+        let (a, x) = (&mut self.gram, &mut self.beta);
+        a.fill(0.);
+        x.fill(0.);
+        for block in &self.blocks {
+            let (i, j) = (block.i, block.j);
+            let w = weight((j - i) as f64);
+            let total = w * block.count as f64;
+            a[i * n + i] += total;
+            a[j * n + j] += total;
+            a[j * n + i] -= total;
+            x[i] -= w * block.sum;
+            x[j] += w * block.sum;
+        }
+        x[0] = 0.;
+        factor(a, n, 1)?;
+        solve(a, x, 1)
+    }
+    pub fn logs(&mut self) -> Result<&[f64]> {
+        for b in &mut self.blocks {
+            b.sum = reduce::<false>(&self.y[b.range.clone()], b.count, 0.);
+        }
+        self.fit(|_| 1.)?;
+        Ok(&self.beta)
+    }
+    /// All three stages, including a second pass over centered residuals.
+    pub fn wrs_logs(&mut self, model: Model) -> Result<&[f64]> {
+        if !matches!(model, Model::Geometric | Model::Fhfa) {
+            return Err(INVALID);
+        }
+        self.logs()?;
+        let n = self.beta.len();
+        let mut m = [0.; 9];
+        let mut rhs = [0.; 3];
+        for b in &self.blocks {
+            let change = self.beta[b.j] - self.beta[b.i];
+            let ss = reduce::<true>(&self.y[b.range.clone()], b.count, change);
+            let h = (b.j - b.i) as f64 / n as f64;
+            let z = [1., h, h * h];
+            for i in 0..3 {
+                rhs[i] += z[i] * ss;
+                for j in 0..=i {
+                    m[i * 3 + j] += z[i] * z[j] * b.count as f64
+                }
+            }
+        }
+        let ([c, l, s], floor) = duration(m, rhs, n, model)?;
+        self.fit(|h| floor / (c + h * (l + h * s)).max(floor))?;
+        Ok(&self.beta)
+    }
 }
